@@ -20,4 +20,6 @@ RUN composer dump-autoload --optimize \
 EXPOSE 8000
 
 ENTRYPOINT ["docker/entrypoint.sh"]
-CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]
+# --no-reload: sem ele, com um .env presente, o serve não repassa as variáveis
+# do docker-compose (DB_DATABASE etc.) para o servidor.
+CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000", "--no-reload"]
