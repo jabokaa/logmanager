@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      APP_URL: http://localhost:8000
+    volumes:
+      # Banco SQLite fica num volume: sobrevive a rebuilds do container.
+      - sqlite-data:/data
+
+volumes:
+  sqlite-data:
