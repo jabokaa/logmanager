@@ -8,17 +8,20 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // Pagamento do motorista: no máximo um por pedido.
         Schema::create('payments', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('order_id')->constrained()->cascadeOnDelete();
-            $table->string('gateway'); // ex.: TesteGateway
-            $table->decimal('amount', 12, 2)->nullable();
+            // unique: é o banco que garante que o mesmo pedido nunca tem dois pagamentos.
+            $table->foreignId('order_id')->unique()->constrained()->cascadeOnDelete();
+            $table->decimal('amount', 12, 2);
             $table->string('status')->default('pending');
-            $table->string('transaction_id')->nullable();
-            $table->string('message')->nullable();
+            $table->unsignedInteger('attempts')->default(0);
+            $table->text('last_error')->nullable();
+            $table->timestamp('paid_at')->nullable();
             $table->timestamps();
 
-            $table->index(['order_id', 'status']);
+            // Usado pelo payments:retry para achar o que ainda não foi pago.
+            $table->index('status');
         });
     }
 

@@ -4,37 +4,45 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreMarketplaceEventsRequest;
+use App\Models\Order;
+use App\Services\EventResult;
 use App\Services\MarketplaceEventService;
 use Illuminate\Http\JsonResponse;
 
 class MarketplaceEventController extends Controller
 {
-    /**
-     * Recebe um lote de eventos do marketplace.
-     *
-     * Exemplo de payload (array JSON na raiz):
-     * [
-     *   { "event_id": "evt-001", "order_id": "PED-100", "type": "created",
-     *     "occurred_at": "2026-11-26T09:00:00Z", "payload": { "store": "Loja A", "value": 150.00 } },
-     *   { "event_id": "evt-002", "order_id": "PED-100", "type": "ready_to_ship",
-     *     "occurred_at": "2026-11-26T09:10:00Z", "payload": {} }
-     * ]
-     */
     public function __construct(
         private readonly MarketplaceEventService $service,
     ) {}
 
+    /**
+     * Recebe um lote de eventos do marketplace (array JSON na raiz).
+     */
     public function store(StoreMarketplaceEventsRequest $request): JsonResponse
     {
-        $results = $this->service->processBatch($request->validated());
+        $results = collect($this->service->processBatch($request->validated()));
 
-        // Se todos os eventos já tinham sido salvos antes, nada novo foi criado: 200.
-        $allDuplicates = collect($results)
-            ->every(fn (array $result) => $result['result'] === MarketplaceEventService::RESULT_DUPLICATE);
+        // Se todos os eventos já tinham sido processados antes, nada mudou: 200.
+        $allDuplicates = $results->every(fn (EventResult $r) => $r->reason === EventResult::DUPLICATE);
+
+        $orders = Order::with('payment')
+            ->whereIn('external_id', $results->pluck('orderId')->unique())
+            ->get()
+            ->map(fn (Order $order) => [
+                'order_id' => $order->external_id,
+                'status' => $order->status?->value,
+                'value' => $order->value,
+                'driver_payment' => $order->payment ? [
+                    'amount' => $order->payment->amount,
+                    'status' => $order->payment->status->value,
+                    'attempts' => $order->payment->attempts,
+                ] : null,
+            ]);
 
         return response()->json([
-            'received' => count($results),
-            'results' => $results,
+            'received' => $results->count(),
+            'results' => $results->map->toArray()->all(),
+            'orders' => $orders,
         ], $allDuplicates ? 200 : 202);
     }
 }

@@ -2,73 +2,116 @@
 
 namespace Tests\Feature\Payment;
 
+use App\Contracts\PaymentGateway;
+use App\Enums\MarketplaceEventType;
 use App\Enums\PaymentStatus;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Services\Payment\PaymentService;
-use App\Services\Payment\TesteGateway;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Support\FakePaymentGateway;
 use Tests\TestCase;
 
 class PaymentServiceTest extends TestCase
 {
     use RefreshDatabase;
 
-    private PaymentService $service;
+    private FakePaymentGateway $gateway;
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->service = app(PaymentService::class);
+        $this->gateway = new FakePaymentGateway;
+        $this->app->instance(PaymentGateway::class, $this->gateway);
     }
 
-    public function test_charge_salva_o_pagamento_com_o_resultado_do_gateway(): void
+    public function test_paga_10_por_cento_do_pedido_entregue(): void
     {
-        $order = Order::create(['external_id' => 'PED-1', 'value' => 50]);
+        $payment = $this->service()->payDriver($this->deliveredOrder(150));
 
-        $payment = $this->service->charge($order);
+        $this->assertSame(PaymentStatus::Paid, $payment->status);
+        $this->assertSame('15.00', $payment->amount);
+        $this->assertSame(1, $payment->attempts);
+        $this->assertNotNull($payment->paid_at);
+        $this->assertSame([['PED-1', 15.0]], $this->gateway->calls);
+    }
+
+    public function test_nao_paga_pedido_nao_entregue_ou_sem_valor(): void
+    {
+        $notDelivered = Order::create(['external_id' => 'PED-1', 'value' => 100, 'status' => MarketplaceEventType::Shipped]);
+        $withoutValue = Order::create(['external_id' => 'PED-2', 'status' => MarketplaceEventType::Delivered]);
+
+        $this->assertNull($this->service()->payDriver($notDelivered));
+        $this->assertNull($this->service()->payDriver($withoutValue));
+        $this->assertSame(0, Payment::count());
+    }
+
+    public function test_tenta_de_novo_quando_o_gateway_falha(): void
+    {
+        $this->gateway->failures = 1;
+
+        $payment = $this->service()->payDriver($this->deliveredOrder(100));
+
+        $this->assertSame(PaymentStatus::Paid, $payment->status);
+        $this->assertSame(2, $payment->attempts);
+        $this->assertNull($payment->last_error);
+    }
+
+    public function test_chamar_de_novo_nao_paga_duas_vezes(): void
+    {
+        $order = $this->deliveredOrder(100);
+
+        $this->service()->payDriver($order);
+        $this->service()->payDriver($order);
+        $this->service()->retryUnpaid();
+
+        $this->assertSame(1, Payment::count());
+        $this->assertCount(1, $this->gateway->calls);
+    }
+
+    public function test_gateway_fora_do_ar_nao_perde_o_pagamento(): void
+    {
+        $this->gateway->failures = 99;
+        $order = $this->deliveredOrder(100);
+
+        $payment = $this->service()->payDriver($order, maxAttempts: 3);
 
         $this->assertSame(PaymentStatus::Failed, $payment->status);
-        $this->assertSame('TesteGateway', $payment->gateway);
-        $this->assertSame('50.00', $payment->amount);
-        $this->assertNull($payment->transaction_id);
+        $this->assertSame(3, $payment->attempts);
+        $this->assertSame('gateway fora do ar', $payment->last_error);
+
+        // O gateway volta: o retry paga uma vez.
+        $this->gateway->failures = 0;
+        $this->service()->retryUnpaid();
+
+        $this->assertSame(PaymentStatus::Paid, $payment->refresh()->status);
+        $this->assertSame(4, $payment->attempts);
     }
 
-    public function test_charge_with_retry_tenta_de_novo_ate_aprovar(): void
+    public function test_pagamento_em_processamento_por_outro_processo_nao_e_pago_de_novo(): void
     {
-        $order = Order::create(['external_id' => 'PED-1', 'value' => 50]);
+        $order = $this->deliveredOrder(100);
+        $payment = Payment::create(['order_id' => $order->id, 'amount' => 10, 'status' => PaymentStatus::Processing]);
 
-        $payment = $this->service->chargeWithRetry($order);
+        $this->service()->attempt($payment);
+        $this->service()->retryUnpaid();
 
-        $this->assertSame(PaymentStatus::Approved, $payment->status);
-        $this->assertStringStartsWith('teste-', $payment->transaction_id);
-        $this->assertSame(
-            [PaymentStatus::Failed, PaymentStatus::Approved],
-            $order->payments()->orderBy('id')->pluck('status')->all(),
-        );
+        $this->assertSame([], $this->gateway->calls);
+        $this->assertSame(PaymentStatus::Processing, $payment->refresh()->status);
     }
 
-    public function test_charge_with_retry_para_no_limite_de_tentativas(): void
+    private function service(): PaymentService
     {
-        $order = Order::create(['external_id' => 'PED-1', 'value' => 0]);
-
-        $payment = $this->service->chargeWithRetry($order, maxAttempts: 3);
-
-        $this->assertSame(PaymentStatus::Failed, $payment->status);
-        $this->assertSame(3, $order->payments()->count());
+        return app(PaymentService::class);
     }
 
-    public function test_charge_aceita_um_valor_diferente_do_pedido(): void
+    private function deliveredOrder(float $value): Order
     {
-        $order = Order::create(['external_id' => 'PED-1', 'value' => 100]);
+        // saveQuietly: sem disparar o observer, para o teste chamar o service diretamente.
+        $order = new Order(['external_id' => 'PED-1', 'value' => $value, 'status' => MarketplaceEventType::Delivered]);
+        $order->saveQuietly();
 
-        $payment = $this->service->charge($order, 10.0);
-
-        $this->assertSame('10.00', $payment->amount);
-    }
-
-    public function test_service_usa_o_teste_gateway_por_padrao(): void
-    {
-        $this->assertInstanceOf(TesteGateway::class, app(\App\Contracts\PaymentGateway::class));
+        return $order;
     }
 }

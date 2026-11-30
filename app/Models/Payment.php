@@ -7,7 +7,7 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
-#[Fillable(['order_id', 'gateway', 'amount', 'status', 'transaction_id', 'message'])]
+#[Fillable(['order_id', 'amount', 'status', 'attempts', 'last_error', 'paid_at'])]
 class Payment extends Model
 {
     /**
@@ -18,6 +18,7 @@ class Payment extends Model
         return [
             'amount' => 'decimal:2',
             'status' => PaymentStatus::class,
+            'paid_at' => 'datetime',
         ];
     }
 

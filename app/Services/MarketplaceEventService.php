@@ -3,58 +3,52 @@
 namespace App\Services;
 
 use App\Enums\MarketplaceEventType;
-use App\Enums\PaymentStatus;
 use App\Models\MarketplaceEvent;
 use App\Models\Order;
-use App\Services\Payment\PaymentService;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class MarketplaceEventService
 {
-    public const RESULT_APPLIED = 'applied';
-
-    public const RESULT_DUPLICATE = 'duplicate';
-
-    public const RESULT_STATUS_IGNORED = 'status_ignored';
-
-    public function __construct(
-        private readonly PaymentService $payments,
-    ) {}
-
     /**
-     * Processa um lote de eventos em ordem cronológica.
+     * Processa um lote de eventos em ordem cronológica (occurred_at).
+     * Um evento com erro não interrompe os outros.
      *
      * @param  array<int, array<string, mixed>>  $events
-     * @return array<int, array{event_id: string, order_id: string, result: string}>
+     * @return array<int, EventResult>
      */
     public function processBatch(array $events): array
     {
         return collect($events)
             ->sortBy(fn (array $event) => Carbon::parse($event['occurred_at'])->getTimestamp())
-            ->map(fn (array $event) => [
-                'event_id' => $event['event_id'],
-                'order_id' => $event['order_id'],
-                'result' => $this->process($event),
-            ])
+            ->map(function (array $event) {
+                try {
+                    return $this->process($event);
+                } catch (Throwable $e) {
+                    Log::error('Falha ao processar evento do marketplace', ['event' => $event, 'exception' => $e]);
+
+                    return new EventResult($event['event_id'], $event['order_id'], EventResult::ERROR, detail: $e->getMessage());
+                }
+            })
             ->values()
             ->all();
     }
 
     /**
-     * Salva o evento e atualiza o pedido.
+     * Salva o evento e atualiza o pedido numa transação.
+     * O pagamento do motorista é disparado pelo OrderObserver depois do commit.
      *
      * @param  array<string, mixed>  $data
      */
-    public function process(array $data): string
+    public function process(array $data): EventResult
     {
-        $orderToCharge = null;
-
-        $result = DB::transaction(function () use ($data, &$orderToCharge) {
+        return DB::transaction(function () use ($data) {
             $order = Order::firstOrCreate(['external_id' => $data['order_id']]);
 
-            // firstOrCreate usa createOrFirst por baixo, então também cobre
-            // duas requisições salvando o mesmo event_id ao mesmo tempo.
+            // event_id é unique e firstOrCreate usa createOrFirst: também cobre
+            // dois processos salvando o mesmo evento ao mesmo tempo.
             $event = MarketplaceEvent::firstOrCreate(
                 ['event_id' => $data['event_id']],
                 [
@@ -66,76 +60,76 @@ class MarketplaceEventService
             );
 
             if (! $event->wasRecentlyCreated) {
-                return self::RESULT_DUPLICATE;
+                return $this->result($event, EventResult::IGNORED, EventResult::DUPLICATE, 'event_id já processado');
             }
 
+            // Trava o pedido: dois eventos do mesmo pedido não decidem o status ao mesmo tempo.
             $order = Order::whereKey($order->id)->lockForUpdate()->first();
 
             $result = $this->applyToOrder($order, $event);
             $order->save();
 
-            // O "created" traz o valor do pedido: é o momento de cobrar.
-            if ($event->type === MarketplaceEventType::Created) {
-                $orderToCharge = $order;
-            }
-
             return $result;
         });
-
-        // Cobra fora da transação: o evento e o pedido já estão salvos
-        // mesmo que o gateway falhe ou demore.
-        if ($orderToCharge && ! $this->isPaid($orderToCharge)) {
-            $this->payments->chargeWithRetry($orderToCharge);
-        }
-
-        return $result;
     }
 
-    private function isPaid(Order $order): bool
+    private function applyToOrder(Order $order, MarketplaceEvent $event): EventResult
     {
-        return $order->payments()->where('status', PaymentStatus::Approved)->exists();
-    }
-
-    private function applyToOrder(Order $order, MarketplaceEvent $event): string
-    {
-        // Os dados do pedido vêm no "created", mesmo que ele chegue depois de outros eventos.
+        // O "created" traz loja e valor. Mesmo atrasado (PED-300), os dados são usados.
+        $filledData = false;
         if ($event->type === MarketplaceEventType::Created) {
             $order->store = $event->payload['store'] ?? $order->store;
             $order->value = $event->payload['value'] ?? $order->value;
+            $filledData = $order->isDirty(['store', 'value']);
         }
 
-        if (! $this->shouldChangeStatus($order, $event)) {
-            return self::RESULT_STATUS_IGNORED;
+        $ignored = $this->whyStatusIsIgnored($order, $event);
+
+        if ($ignored === null) {
+            $previous = $order->status?->value ?? 'nenhum';
+            $order->status = $event->type;
+            $order->status_changed_at = $event->occurred_at;
+
+            return $this->result($event, EventResult::APPLIED, detail: "status {$previous} -> {$event->type->value}");
         }
 
-        $order->status = $event->type;
-        $order->status_changed_at = $event->occurred_at;
+        [$reason, $detail] = $ignored;
 
-        return self::RESULT_APPLIED;
+        if ($filledData) {
+            return $this->result($event, EventResult::APPLIED, $reason, "loja e valor preenchidos; status mantido: {$detail}");
+        }
+
+        return $this->result($event, EventResult::IGNORED, $reason, $detail);
     }
 
-    private function shouldChangeStatus(Order $order, MarketplaceEvent $event): bool
+    /**
+     * @return array{0: string, 1: string}|null null quando o status deve mudar
+     */
+    private function whyStatusIsIgnored(Order $order, MarketplaceEvent $event): ?array
     {
-        if ($order->status === null) {
-            return true;
+        $current = $order->status;
+
+        if ($current === null) {
+            return null;
         }
 
-        // Pedido entregue ou cancelado não muda mais (ex.: "shipped" depois de "cancelled").
-        if ($order->status->isFinal()) {
-            return false;
+        if ($current->isFinal()) {
+            return [EventResult::ORDER_FINAL, "pedido já está em {$current->value}"];
         }
 
-        // Evento atrasado: aconteceu antes da última mudança de status.
         if (! $event->occurred_at->greaterThan($order->status_changed_at)) {
-            return false;
+            return [EventResult::STALE, "ocorreu antes do status atual ({$current->value} em {$order->status_changed_at->toIso8601ZuluString()})"];
         }
 
-        // Cancelamento vale a partir de qualquer status não final.
-        if ($event->type === MarketplaceEventType::Cancelled) {
-            return true;
+        if ($event->type !== MarketplaceEventType::Cancelled && $event->type->step() <= $current->step()) {
+            return [EventResult::REGRESSION, "{$event->type->value} voltaria o pedido de {$current->value}"];
         }
 
-        // Não volta no fluxo (ex.: "ready_to_ship" depois de "shipped").
-        return $event->type->step() > $order->status->step();
+        return null;
+    }
+
+    private function result(MarketplaceEvent $event, string $result, ?string $reason = null, ?string $detail = null): EventResult
+    {
+        return new EventResult($event->event_id, $event->order->external_id, $result, $reason, $detail);
     }
 }

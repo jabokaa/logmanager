@@ -2,10 +2,14 @@
 
 namespace App\Contracts;
 
-use App\Models\Order;
-use App\Services\Payment\PaymentResult;
+use App\Exceptions\PaymentGatewayException;
 
 interface PaymentGateway
 {
-    public function pay(Order $order, float $amount): PaymentResult;
+    /**
+     * Registra o pagamento do motorista no serviço externo.
+     *
+     * @throws PaymentGatewayException quando o serviço falha ou demora demais
+     */
+    public function pay(string $orderId, float $amount): void;
 }
